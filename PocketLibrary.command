@@ -39,6 +39,31 @@ my $EXTMAP_BUILT = 0;
 my %ARCHIVE_IDX;       # lazily built: lc(basename) -> [ {path,size} ]
 my $ARCHIVE_LOADED = 0;
 my $ARCHIVE_ITEM = 'openFPGA-Files';   # community archive Pocket Sync uses; swap to use another source
+my @CATALOG; my $CATALOG_LOADED = 0;   # lazily built: community openFPGA core inventory
+my $CATALOG_URL = 'https://openfpga-cores-inventory.github.io/analogue-pocket/api/v2/cores.json';
+# NOTE: these constant tables must live BEFORE the accept loop below — a `my %H = (...)`
+# placed after it never runs its initializer (the loop never returns), leaving the hash empty.
+my %LIBRETRO = (       # platform_id -> libretro thumbnail folder, for box-art lookups
+    gb=>'Nintendo - Game Boy', gbc=>'Nintendo - Game Boy Color', gba=>'Nintendo - Game Boy Advance',
+    sgb=>'Nintendo - Game Boy Color', nes=>'Nintendo - Nintendo Entertainment System',
+    snes=>'Nintendo - Super Nintendo Entertainment System', poke_mini=>'Nintendo - Pokemon Mini',
+    genesis=>'Sega - Mega Drive - Genesis', sms=>'Sega - Master System - Mark III', gg=>'Sega - Game Gear',
+    sg1000=>'Sega - SG-1000', pce=>'NEC - PC Engine - TurboGrafx 16', pcecd=>'NEC - PC Engine CD - TurboGrafx-CD',
+    lynx=>'Atari - Lynx', '2600'=>'Atari - 2600', '7800'=>'Atari - 7800', ng=>'SNK - Neo Geo',
+    wonderswan=>'Bandai - WonderSwan', coleco=>'Coleco - ColecoVision', intv=>'Mattel - Intellivision',
+    vectrex=>'GCE - Vectrex', supervision=>'Watara - Supervision', arduboy=>'Arduboy Inc - Arduboy',
+);
+my %EXT_PLATFORM = (   # fallback hints: place a ROM (and suggest a core) even when no installed core claims the type
+    gb=>'gb', gbc=>'gbc', gba=>'gba',
+    nes=>'nes', fds=>'nes',
+    sfc=>'snes', smc=>'snes',
+    md=>'genesis', gen=>'genesis', smd=>'genesis',
+    sms=>'sms', gg=>'gg', sg=>'sg1000',
+    pce=>'pce', sgx=>'pce',
+    lnx=>'lynx', ws=>'wonderswan', wsc=>'wonderswan',
+    col=>'coleco', int=>'intv', vec=>'vectrex', min=>'poke_mini',
+    a26=>'2600', a78=>'7800',
+);
 
 # ---- start local server on a random free port, localhost only ----
 my $srv = IO::Socket::INET->new(
@@ -69,7 +94,7 @@ while (my $cli = $srv->accept) {
 # ============================ HTTP plumbing ============================
 sub handle {
     my ($c) = @_;
-    my ($method, $uri);
+    my ($method, $uri, $clen);
     {
         local $/ = "\r\n";              # CRLF separator ONLY while reading request line + headers
         my $reqline = <$c>;
@@ -77,15 +102,28 @@ sub handle {
         $reqline =~ s/\r?\n$//;
         ($method, $uri) = split /\s+/, $reqline;
         return unless defined $uri;
-        while (my $l = <$c>) { last if $l eq "\r\n" || $l eq "\n"; }
+        while (my $l = <$c>) {
+            last if $l eq "\r\n" || $l eq "\n";
+            $clen = $1 if $l =~ /^Content-Length:\s*(\d+)/i;
+        }
     }   # $/ restored to default "\n" — so `df` and other list-context backticks parse correctly
+    my $body = '';
+    if ($clen) {                                      # read the request body (e.g. a pasted image upload)
+        $clen = 25_000_000 if $clen > 25_000_000;     # sanity cap
+        my $got = 0;
+        while ($got < $clen) {
+            my $chunk; my $n = read($c, $chunk, $clen - $got);
+            last if !defined $n || $n == 0;
+            $body .= $chunk; $got += $n;
+        }
+    }
     my ($path, $qs) = split /\?/, $uri, 2;
     my %q = parse_qs($qs // '');
-    route($c, $method, $path, \%q);
+    route($c, $method, $path, \%q, $body);
 }
 
 sub route {
-    my ($c, $method, $path, $q) = @_;
+    my ($c, $method, $path, $q, $body) = @_;
 
     return reply($c, 200, 'text/html; charset=utf-8', page()) if $path eq '/';
     return reply($c, 404, 'text/plain', 'not found') if $path eq '/favicon.ico';
@@ -100,6 +138,10 @@ sub route {
     }
     if ($path eq '/shot') { return serve_shot($c, $q->{p} // ''); }
     if ($path eq '/art')  { return serve_art($c, $q); }
+    if ($path eq '/api/setart') {
+        return reply($c, 200, 'application/json; charset=utf-8',
+            $JSON->encode(api_setart($q->{system} // '', $q->{file} // '', $body)));
+    }
 
     if ($path =~ m{^/api/(\w+)$}) {
         my $ep = $1;
@@ -116,6 +158,11 @@ sub route {
           : $ep eq 'reset'    ? api_reset($q->{confirm} // '')
           : $ep eq 'setup'    ? api_setup($q->{vol} // '')
           : $ep eq 'eject'    ? api_eject()
+          : $ep eq 'catalog'  ? api_catalog()
+          : $ep eq 'coreinstall'   ? api_coreinstall($q->{id} // '')
+          : $ep eq 'coreuninstall' ? api_coreuninstall($q->{id} // '')
+          : $ep eq 'coreessential' ? api_coreessential()
+          : $ep eq 'coresweep'     ? api_coresweep()
           : $ep eq 'fetchone' ? api_fetchone($q->{system} // '', $q->{file} // '')
           : $ep eq 'rename'   ? api_rename($q->{system} // '', $q->{rel} // '', $q->{new} // '')
           : $ep eq 'delete'   ? api_delete($q->{system} // '', $q->{rel} // '')
@@ -278,19 +325,41 @@ sub api_revealfile {
     system("open", "-R", $f);
     return { ok => JSON::PP::true };
 }
-my %LIBRETRO = (
-    gb=>'Nintendo - Game Boy', gbc=>'Nintendo - Game Boy Color', gba=>'Nintendo - Game Boy Advance',
-    sgb=>'Nintendo - Game Boy Color', nes=>'Nintendo - Nintendo Entertainment System',
-    snes=>'Nintendo - Super Nintendo Entertainment System', poke_mini=>'Nintendo - Pokemon Mini',
-    genesis=>'Sega - Mega Drive - Genesis', sms=>'Sega - Master System - Mark III', gg=>'Sega - Game Gear',
-    sg1000=>'Sega - SG-1000', pce=>'NEC - PC Engine - TurboGrafx 16', pcecd=>'NEC - PC Engine CD - TurboGrafx-CD',
-    lynx=>'Atari - Lynx', '2600'=>'Atari - 2600', '7800'=>'Atari - 7800', ng=>'SNK - Neo Geo',
-    wonderswan=>'Bandai - WonderSwan', coleco=>'Coleco - ColecoVision', intv=>'Mattel - Intellivision',
-    vectrex=>'GCE - Vectrex', supervision=>'Watara - Supervision', arduboy=>'Arduboy Inc - Arduboy',
-);
+sub art_safe { my ($s, $f) = @_; return ($s =~ /^[A-Za-z0-9_.\- ]+$/ && length $f && $f !~ m{[/\\]} && $f !~ /\.\./); }
+sub custom_art_path {              # a user-pasted cover for this exact ROM, if one was saved
+    my ($card, $system, $file) = @_;
+    return undef unless $card && art_safe($system, $file);
+    my $dir = "$card/.pocketlibrary/art/$system";
+    for my $e (qw(png jpg jpeg gif webp)) { my $p = "$dir/$file.$e"; return $p if -f $p; }
+    return undef;
+}
+sub api_setart {                   # save a pasted image as custom box art for one game
+    my ($system, $file, $body) = @_;
+    my $card = card(); return { error => 'No card.' } unless $card;
+    return { error => 'Invalid request.' } unless art_safe($system, $file);
+    return { error => 'No image data received.' } unless defined $body && length($body) > 12;
+    my $ext = substr($body,0,8) eq "\x89PNG\r\n\x1a\n"                       ? 'png'
+            : substr($body,0,3) eq "\xFF\xD8\xFF"                            ? 'jpg'
+            : substr($body,0,4) eq 'GIF8'                                    ? 'gif'
+            : (substr($body,0,4) eq 'RIFF' && substr($body,8,4) eq 'WEBP')  ? 'webp' : '';
+    return { error => 'Clipboard image must be PNG, JPEG, GIF, or WebP.' } unless $ext;
+    my $dir = "$card/.pocketlibrary/art/$system";
+    make_path($dir) unless -d $dir;
+    unlink "$dir/$file.$_" for qw(png jpg jpeg gif webp);   # clear any previous art so the new one wins
+    open my $fh, '>:raw', "$dir/$file.$ext" or return { error => "Couldn't save the image." };
+    print $fh $body; close $fh;
+    return { ok => JSON::PP::true, ext => $ext };
+}
 sub serve_art {
     my ($c, $q) = @_;
     my $system = $q->{system} // ''; my $name = $q->{file} // '';
+    if (my $cp = custom_art_path(card(), $system, $name)) {   # a pasted cover always wins over the online one
+        my $ct = $cp =~ /\.png$/i ? 'image/png' : $cp =~ /\.(jpe?g)$/i ? 'image/jpeg'
+               : $cp =~ /\.gif$/i ? 'image/gif' : 'image/webp';
+        open my $fh, '<:raw', $cp or return reply($c, 404, 'text/plain', 'err');
+        local $/; my $b = <$fh>; close $fh;
+        return reply($c, 200, $ct, $b);
+    }
     my $folder = $LIBRETRO{$system};
     return reply($c, 404, 'text/plain', 'no art') unless $folder && length $name;
     $name =~ s/\.[^.]+$//;
@@ -383,6 +452,8 @@ sub api_screens {
 sub api_add {
     my $card = card(); return { error => 'No card found.' } unless $card;
     build_extmap($card) unless $EXTMAP_BUILT;
+    my %installed_plat;
+    for my $cn (dirlist_dirs("$card/Cores")) { $installed_plat{$_} = 1 for core_platform_ids($card, $cn); }
     my $picked = osa(<<'OSA');
 try
   set theFiles to choose file with prompt "Pick game ROM files to add (you can select several):" with multiple selections allowed
@@ -409,12 +480,14 @@ OSA
         if (@$cands == 1)      { $pid = $cands->[0]; }
         elsif (grep { $_ eq $ext } @$cands) { $pid = $ext; }
         elsif (@$cands > 1)    { $pid = pick_system($ext, $cands); }
+        $pid ||= $EXT_PLATFORM{$ext};        # no installed core claims it — fall back to a known system
         if (!$pid) { push @skipped, { name => $base, reason => "unknown type (.$ext)" }; next; }
         my $destdir = "$card/Assets/$pid/common";
         make_path($destdir) unless -d $destdir;
         if (copy($p, "$destdir/$base")) {
             unlink "$destdir/._$base";
-            push @added, { name => $base, system => $pid, systemName => sysname($card, $pid) };
+            push @added, { name => $base, system => $pid, systemName => sysname($card, $pid),
+                           needsCore => ($installed_plat{$pid} ? undef : $pid) };
         } else {
             push @skipped, { name => $base, reason => "copy failed" };
         }
@@ -491,6 +564,155 @@ sub api_eject {
         : { error => 'Could not eject — close anything using the card, then try again.' };
 }
 
+# ---- Cores: install / uninstall / prune ----
+sub load_catalog {                 # community openFPGA core inventory (the list Pocket Sync browses)
+    return \@CATALOG if $CATALOG_LOADED;
+    my $json = `curl -s --max-time 30 "$CATALOG_URL" 2>/dev/null`;
+    my $d = eval { $JSON->decode($json) } or return undef;
+    @CATALOG = @{ $d->{data} || [] };
+    $CATALOG_LOADED = 1;
+    return \@CATALOG;
+}
+sub api_catalog {
+    my $card = card(); return { error => 'No card found.' } unless $card;
+    my $data = load_catalog() or return { error => "Couldn't reach the core catalog — check your internet connection." };
+    my %installed = map { $_ => 1 } dirlist_dirs("$card/Cores");
+    my @items;
+    for my $c (@$data) {
+        my $id = $c->{identifier} or next;
+        my $pm = $c->{platform} || {};
+        push @items, {
+            id => $id, platform => ($c->{platform_id} // ''),
+            name => ($pm->{name} // $id), manufacturer => ($pm->{manufacturer} // ''),
+            year => ($pm->{year} // ''), category => bucket($pm->{category} // 'Other'),
+            version => ($c->{version} // ''),
+            installed => ($installed{$id} ? JSON::PP::true : JSON::PP::false),
+            requiresLicense => ($c->{requires_license} ? JSON::PP::true : JSON::PP::false),
+        };
+    }
+    @items = sort { lc($a->{name}) cmp lc($b->{name}) || lc($a->{id}) cmp lc($b->{id}) } @items;
+    my $avail = grep { !$_->{installed} } @items;
+    return { items => \@items, total => scalar(@items), available => $avail };
+}
+sub api_coreinstall {
+    my ($id) = @_;
+    my $card = card(); return { error => 'No card found.' } unless $card;
+    return { error => 'Invalid core id.' } unless $id =~ /^[A-Za-z0-9_.\- ]+$/ && $id !~ /\.\./;
+    my $data = load_catalog() or return { error => "Couldn't reach the core catalog — check your internet connection." };
+    my ($c) = grep { ($_->{identifier} // '') eq $id } @$data;
+    return { error => 'That core is not in the catalog.' } unless $c;
+    my $url = $c->{download_url} // '';
+    return { error => 'No download is available for that core.' } unless $url =~ m{^https://};
+    my $tmp = "/tmp/plc_${$}_" . int(rand(1e6)) . ".zip";
+    my $rc = system("curl", "-sL", "--fail", "--max-time", "300", "-o", $tmp, $url);
+    if ($rc != 0 || !-s $tmp) { unlink $tmp; return { error => 'Download failed — the release may be unavailable.' }; }
+    my $urc = system("unzip", "-o", "-q", $tmp, "-d", $card);   # zips lay out Cores/ Platforms/ Assets/ at the root
+    unlink $tmp;
+    system("rm", "-rf", "$card/__MACOSX");
+    return { error => "Downloaded, but couldn't unpack the core." } if $urc != 0 || ! -d "$card/Cores/$id";
+    return { ok => JSON::PP::true, id => $id, name => ($c->{platform}{name} // $id) };
+}
+sub core_platform_ids {
+    my ($card, $id) = @_;
+    my $cj = read_json("$card/Cores/$id/core.json") or return ();
+    return @{ $cj->{core}{metadata}{platform_ids} || [] };
+}
+sub remove_core_dir {              # delete a core (and its per-core Settings); leaves Assets/games alone
+    my ($card, $id) = @_;
+    my $dir = "$card/Cores/$id";
+    return 0 unless -d $dir;
+    system("bash", "-c", "chflags -R nouchg " . shq($dir) . " 2>/dev/null; rm -rf " . shq($dir));
+    return 0 if -d $dir;
+    my $sdir = "$card/Settings/$id"; system("rm", "-rf", $sdir) if -d $sdir;
+    return 1;
+}
+sub catalog_support_map {          # pid -> { lc(filename) => 1 }: BIOS/support files the catalog declares for each system
+    my $data = load_catalog() or return undef;
+    my %m;
+    for my $c (@$data) {
+        for my $a (@{ $c->{assets} || [] }) {
+            my $pid = $a->{platform} // $c->{platform_id};
+            my $fn  = $a->{filename}; next unless defined $pid && defined $fn && length $fn;
+            (my $b = $fn) =~ s{^.*/}{};
+            $m{$pid}{lc $b} = 1;
+        }
+    }
+    return \%m;
+}
+sub real_game_files {              # files in Assets/<pid> that are actual games, not BIOS/support
+    my ($dir, $pid, $support, $catsup) = @_;   # $support: installed-core map (exact names); $catsup: catalog map (lc)
+    return () unless -d $dir;
+    my @g;
+    find({ wanted => sub {
+        return unless -f $_;
+        return if /^\./ || /\.json$/i || /bios/i || /\.(sav|srm|pal|brm|eep|sram)$/i;
+        return if $support && $support->{$pid} && $support->{$pid}{$_};
+        return if $catsup  && $catsup->{$pid}  && $catsup->{$pid}{lc $_};
+        push @g, $_;
+    }, no_chdir => 0 }, $dir);
+    return @g;
+}
+sub sweep_orphans {                # remove platforms (json+image+Assets) that have no installed core and no real games
+    my ($card, $support, $catsup) = @_;
+    my %coreplat;
+    for my $cn (dirlist_dirs("$card/Cores")) { $coreplat{$_} = 1 for core_platform_ids($card, $cn); }
+    my %pids;                                          # consider every system named by a Platforms json OR an Assets folder
+    for my $pf (dirlist_files("$card/Platforms", qr/\.json$/)) { (my $p = $pf) =~ s/\.json$//; $pids{$p} = 1; }
+    $pids{$_} = 1 for dirlist_dirs("$card/Assets");
+    my (@removed, @kept);
+    for my $pid (sort keys %pids) {
+        next if $coreplat{$pid};                       # a core still uses this system — leave it alone
+        my @reals = real_game_files("$card/Assets/$pid", $pid, $support, $catsup);
+        if (@reals) { push @kept, { id => $pid, games => scalar(@reals) }; next; }  # has real games — preserve
+        unlink "$card/Platforms/$pid.json";
+        unlink "$card/Platforms/_images/$pid.bin";
+        system("rm", "-rf", "$card/Assets/$pid") if -d "$card/Assets/$pid";
+        push @removed, $pid;
+    }
+    return (\@removed, \@kept);
+}
+sub api_coreuninstall {
+    my ($id) = @_;
+    my $card = card(); return { error => 'No card found.' } unless $card;
+    return { error => 'Invalid core id.' } unless $id =~ /^[A-Za-z0-9_.\- ]+$/ && $id !~ /\.\./;
+    return { error => 'That core is not installed.' } unless -d "$card/Cores/$id";
+    my ($support) = core_files();                       # capture BIOS knowledge BEFORE removing the core
+    my $catsup = catalog_support_map();
+    remove_core_dir($card, $id) or return { error => "Couldn't remove the core files." };
+    my ($removed) = sweep_orphans($card, $support, $catsup);
+    return { ok => JSON::PP::true, id => $id, removedPlatforms => $removed };
+}
+sub api_coreessential {            # keep only cores whose platform has at least one installed game
+    my $card = card(); return { error => 'No card found.' } unless $card;
+    my ($support) = core_files();                       # full map while every core is still present
+    my $catsup = catalog_support_map();
+    my %hasgames;
+    for my $pf (dirlist_files("$card/Platforms", qr/\.json$/)) {
+        (my $pid = $pf) =~ s/\.json$//;
+        $hasgames{$pid} = 1 if real_game_files("$card/Assets/$pid", $pid, $support, $catsup);
+    }
+    return { error => 'No installed games found — add games first, otherwise this would remove every core.' }
+        unless %hasgames;
+    my (@kept, @removedCores);
+    for my $cn (dirlist_dirs("$card/Cores")) {
+        my @pids = core_platform_ids($card, $cn);
+        if (grep { $hasgames{$_} } @pids) { push @kept, $cn; next; }
+        push @removedCores, $cn if remove_core_dir($card, $cn);
+    }
+    my ($removedPlatforms) = sweep_orphans($card, $support, $catsup);
+    return { ok => JSON::PP::true, keptCount => scalar(@kept), kept => \@kept,
+             removedCount => scalar(@removedCores), removedCores => \@removedCores,
+             removedPlatforms => $removedPlatforms };
+}
+sub api_coresweep {                # clean up leftover BIOS/metadata from already-uninstalled cores
+    my $card = card(); return { error => 'No card found.' } unless $card;
+    my ($support) = core_files();
+    my $catsup = catalog_support_map();
+    my ($removed, $kept) = sweep_orphans($card, $support, $catsup);
+    return { ok => JSON::PP::true, removed => $removed, removedCount => scalar(@$removed),
+             kept => $kept, offline => ($catsup ? JSON::PP::false : JSON::PP::true) };
+}
+
 # ============================ helpers ============================
 sub card {
     opendir(my $dh, '/Volumes') or return undef;
@@ -549,7 +771,7 @@ sub scan_games {
     my @g; my ($bytes, $n) = (0, 0);
     find({ wanted => sub {
         return unless -f $_;
-        return if /^\./ || /\.json$/i || /bios/i || /\.(sav|srm)$/i;
+        return if /^\./ || /\.json$/i || /bios/i || /\.(sav|srm|pal|brm|eep|sram)$/i;  # saves, palettes & BIOS aren't games
         return if $exclude->{$_};            # core-declared support/BIOS files aren't games
         my $s = -s $File::Find::name || 0;
         (my $rel = $File::Find::name) =~ s{^\Q$dir\E/?}{};
@@ -756,6 +978,23 @@ ul.games li{font-size:12.5px;color:var(--txt);padding:7px 2px;border-bottom:1px 
 white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
 ul.games li:hover{color:var(--accent)}
 .muted{color:var(--dim);font-size:12px;margin-top:9px}
+/* game-centric grid */
+.sys-head{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:4px 0 14px}
+.sys-head .sn{font-size:15px;font-weight:600;color:var(--bright)}
+.sys-head .sm{font-size:12px;color:var(--dim)}
+.game-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(148px,1fr));gap:18px;margin-bottom:30px}
+.game-card{cursor:pointer}
+.game-card .cover{position:relative;width:100%;aspect-ratio:3/4;background:var(--panel2);border:1px solid var(--line);
+border-radius:10px;overflow:hidden;display:flex;align-items:center;justify-content:center;transition:.12s}
+.game-card:hover .cover{border-color:var(--accent);transform:translateY(-3px);box-shadow:0 10px 26px rgba(0,0,0,.5)}
+.game-card .cover img{width:100%;height:100%;object-fit:contain;display:block}
+.game-card .cover .ph{padding:12px 10px;font-size:11.5px;color:var(--dim);text-align:center;line-height:1.5;
+display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}
+.game-card .gt{margin-top:9px;font-size:13px;font-weight:600;color:var(--txt);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.game-card:hover .gt{color:var(--accent)}
+.game-card .gs{font-size:11.5px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:1px}
+.art.pasteable{cursor:pointer}
+.art .pastehint{display:block;margin-top:9px;font-size:11px;color:var(--accent);opacity:.85}
 /* generic */
 .section-title{font-size:12px;text-transform:uppercase;letter-spacing:1.2px;color:var(--dim);
 border-bottom:1px solid var(--line);padding-bottom:10px;margin:0 0 16px}
@@ -850,6 +1089,44 @@ async function setupCard(vol){toast('<span class="spin"></span>Setting up…');c
 let MODAL=null;
 function closeModal(){if(MODAL){MODAL.remove();MODAL=null;}}
 document.addEventListener('keydown',e=>{if(e.key==='Escape')closeModal();});
+/* paste custom box art: click the art (Clipboard API) or press Cmd/Ctrl+V */
+async function pasteArt(){
+  if(!MODAL)return;
+  try{
+    const items=await navigator.clipboard.read();
+    for(const it of items){
+      const type=it.types.find(t=>t.startsWith('image/'));
+      if(type){const blob=await it.getType(type);return uploadArt(MODAL.dataset.s,MODAL.dataset.f,blob);}
+    }
+    toast('No image in the clipboard. Copy an image first, then click again — or press ⌘V.');
+  }catch(e){ toast('Press ⌘V to paste your copied image here.'); }
+}
+document.addEventListener('paste',e=>{
+  if(!MODAL)return;
+  const items=(e.clipboardData&&e.clipboardData.items)||[];
+  for(const it of items){
+    if(it.type&&it.type.startsWith('image/')){
+      const blob=it.getAsFile();
+      if(blob){e.preventDefault();uploadArt(MODAL.dataset.s,MODAL.dataset.f,blob);return;}
+    }
+  }
+});
+async function uploadArt(sys,file,blob){
+  if(!blob)return;
+  if(blob.size>25e6){toast('That image is too large (max 25 MB).');return;}
+  toast('<span class="spin"></span>Saving artwork…');
+  try{
+    const r=await fetch('/api/setart?t='+T+'&system='+encodeURIComponent(sys)+'&file='+encodeURIComponent(file),
+      {method:'POST',headers:{'Content-Type':blob.type||'image/png'},body:blob});
+    const j=await r.json();
+    if(j.error){toast('⚠️ '+j.error);return;}
+    toast('✓ Artwork saved');
+    const bust='/art?t='+T+'&system='+encodeURIComponent(sys)+'&file='+encodeURIComponent(file)+'&v='+Date.now();
+    const img=MODAL&&MODAL.querySelector('#artimg');
+    if(img){img.style.display='block';img.src=bust;}
+    if(curTab==='library'&&STATE){drawGrid();}   // refresh the cover behind the modal
+  }catch(e){ toast('⚠️ Could not save the artwork.'); }
+}
 function openGame(node){
   const sys=node.dataset.s, rel=node.dataset.r, name=node.dataset.f;
   const system=(STATE.systems||[]).find(x=>x.id===sys)||{};
@@ -861,10 +1138,13 @@ function openGame(node){
   bg.className='modal-bg';bg.dataset.s=sys;bg.dataset.r=rel;bg.dataset.f=name;
   bg.onclick=function(e){if(e.target===bg)closeModal();};
   bg.innerHTML=`<div class="modal">
-    <div class="art">
-      <div class="ph">No artwork found<br><span style="font-size:11px">${esc(system.name||sys)}</span></div>
-      <img alt="" src="${artUrl}" onload="this.previousElementSibling.style.display='none'" onerror="this.remove()">
-      <div class="x" onclick="closeModal()">✕</div>
+    <div class="art pasteable" id="artbox" onclick="pasteArt()" title="Click and paste an image to set custom box art">
+      <div class="ph" id="artph">No artwork found<br><span style="font-size:11px">${esc(system.name||sys)}</span>
+        <span class="pastehint">Click here &amp; paste an image (⌘V) to set box art</span></div>
+      <img id="artimg" alt="" src="${artUrl}"
+        onload="document.getElementById('artph').style.display='none';this.style.display='block'"
+        onerror="this.style.display='none';document.getElementById('artph').style.display='block'">
+      <div class="x" onclick="event.stopPropagation();closeModal()">✕</div>
     </div>
     <div class="body">
       <h2>${esc(title)}</h2>
@@ -982,8 +1262,7 @@ function drawGrid(){
   let sys=STATE.systems.filter(s=>(cat==='all'||s.category===cat));
   let out='';
   for(const b of order){
-    let list=sys.filter(s=>s.category===b);
-    list=list.filter(s=>{
+    let list=sys.filter(s=>s.category===b).filter(s=>{
       if(!showEmpty && s.count===0) return false;
       if(!ql) return true;
       if((s.name+' '+s.id).toLowerCase().includes(ql)) return true;
@@ -991,26 +1270,28 @@ function drawGrid(){
     });
     if(!list.length) continue;
     list.sort((a,z)=>z.count-a.count||a.name.localeCompare(z.name));
-    const withG=list.filter(s=>s.count>0).length;
-    out+=`<div class="section-title">${secLabel[b]} &nbsp;·&nbsp; ${withG} with games</div><div class="grid" style="margin-bottom:26px">`;
-    for(const s of list) out+=cardHTML(s);
-    out+='</div>';
+    const totalGames=list.reduce((n,s)=>n+s.count,0);
+    out+=`<div class="section-title">${secLabel[b]} &nbsp;·&nbsp; ${totalGames} game${totalGames===1?'':'s'}</div>`;
+    for(const s of list){
+      let games=s.games;
+      if(ql && !(s.name+' '+s.id).toLowerCase().includes(ql)) games=games.filter(g=>g.name.toLowerCase().includes(ql));
+      const meta=[s.manufacturer,s.year,s.id].filter(Boolean).join(' · ');
+      out+=`<div class="sys-head"><span class="sn">${esc(s.name)}</span>
+        <span class="sm">${esc(meta)} &nbsp;·&nbsp; ${s.count} game${s.count===1?'':'s'}${s.count>0?' · '+esc(s.size):''}</span></div>`;
+      if(s.missingFiles>0) out+=`<div class="warn" style="margin:-6px 0 14px">needs ${s.missingFiles} support file${s.missingFiles>1?'s':''} — see Missing Files</div>`;
+      if(games.length) out+='<div class="game-grid">'+games.map(g=>gameCardHTML(s,g)).join('')+'</div>';
+      else out+=`<div class="muted" style="margin:-6px 0 26px">no games yet · drop ${esc(s.id)} ROMs here</div>`;
+    }
   }
   $('#grid').innerHTML=out||'<div class="emptystate"><div class="big">🔍</div>Nothing matches.</div>';
 }
-function cardHTML(s){
-  const meta=[s.manufacturer,s.year,s.id].filter(Boolean).join(' · ');
-  const tag=s.count>0?`<span class="tag has">${s.count} · ${s.size}</span>`:`<span class="tag no">empty</span>`;
-  let body;
-  if(s.count>0){
-    body=`<ul class="games">${s.games.map(g=>`<li data-s="${esc(s.id)}" data-r="${esc(g.rel)}" data-f="${esc(g.name)}" onclick="openGame(this)">${esc(g.name)} <span style="color:var(--dim)">· ${g.size}</span></li>`).join('')}</ul>`;
-  }else{
-    body=`<div class="muted">no games yet · drop ${esc(s.id)} ROMs here</div>`;
-  }
-  let warn='';
-  if(s.missingFiles>0) warn=`<div class="warn">needs ${s.missingFiles} support file${s.missingFiles>1?'s':''} — see Missing Files</div>`;
-  return `<div class="card ${s.count>0?'':'empty'}"><div class="h"><span class="nm">${esc(s.name)}</span>${tag}</div>
-    <div class="meta">${esc(meta)}</div>${warn}${body}</div>`;
+function gameCardHTML(s,g){
+  const title=g.name.replace(/\.[^.]+$/,'');
+  const art='/art?t='+T+'&system='+encodeURIComponent(s.id)+'&file='+encodeURIComponent(g.name);
+  return `<div class="game-card" data-s="${esc(s.id)}" data-r="${esc(g.rel)}" data-f="${esc(g.name)}" onclick="openGame(this)" title="${esc(title)}">
+    <div class="cover"><div class="ph">${esc(title)}</div><img loading="lazy" alt="" src="${art}"
+      onload="this.previousElementSibling.style.display='none'" onerror="this.style.display='none'"></div>
+    <div class="gt">${esc(title)}</div><div class="gs">${esc(s.name)} · ${g.size}</div></div>`;
 }
 
 /* ---------- Add Games ---------- */
@@ -1034,7 +1315,14 @@ function renderAdd(){
     let h='';
     if(r.added&&r.added.length){
       h+=`<div class="warn" style="color:var(--green);background:rgba(169,182,101,.12);border-color:transparent">✓ Added ${r.added.length} game(s):</div>`;
-      h+='<ul class="games" style="max-height:none">'+r.added.map(a=>`<li>${esc(a.name)} → <b>${esc(a.systemName)}</b></li>`).join('')+'</ul>';
+      h+='<ul class="games" style="max-height:none">'+r.added.map(a=>`<li>${esc(a.name)} → <b>${esc(a.systemName)}</b>${a.needsCore?' <span style="color:var(--accent)">· no core yet</span>':''}</li>`).join('')+'</ul>';
+    }
+    const needs=[...new Set((r.added||[]).filter(a=>a.needsCore).map(a=>a.needsCore))];
+    if(needs.length){
+      h+=`<div class="warn" style="margin-top:14px">⚠️ ${needs.length===1?'This system has':'These systems have'} no core installed yet, so the game${needs.length===1?'':'s'} won't run on your Pocket until you add one:</div>`;
+      h+='<div id="needcores" style="margin-top:10px;display:flex;flex-direction:column;gap:8px">'+needs.map(pid=>
+        `<div data-pid="${esc(pid)}" style="display:flex;align-items:center;gap:10px"><b>${esc(pid)}</b>
+          <button class="btn" onclick="installCoreFor('${esc(pid)}',this)">Install a core for ${esc(pid)}</button></div>`).join('')+'</div>';
     }
     if(r.skipped&&r.skipped.length){
       h+=`<div class="warn" style="margin-top:12px">Skipped ${r.skipped.length}:</div>`;
@@ -1043,6 +1331,20 @@ function renderAdd(){
     $('#addres').innerHTML=h;
     if(r.added&&r.added.length){toast('✓ '+r.added.length+' game(s) added');STATE=await api('state');$('#b-games').textContent=STATE.totals.games;}
   };
+}
+async function installCoreFor(pid,btn){
+  btn.disabled=true;btn.innerHTML='<span class="spin"></span>Finding a core…';
+  if(!CATALOG){const r=await api('catalog');if(r.error){toast('⚠️ '+r.error);btn.disabled=false;btn.textContent='Install a core for '+pid;return;}CATALOG=r.items;}
+  const opts=CATALOG.filter(c=>c.platform===pid&&!c.installed);
+  if(!opts.length){toast('No core for "'+pid+'" found in the catalog.');btn.disabled=false;btn.textContent='Install a core for '+pid;return;}
+  const pick=opts[0];
+  btn.innerHTML='<span class="spin"></span>Installing '+esc(pick.name)+'…';
+  const r=await api('coreinstall','&id='+encodeURIComponent(pick.id));
+  if(r.error){toast('⚠️ '+r.error);btn.disabled=false;btn.textContent='Install a core for '+pid;return;}
+  const it=CATALOG.find(c=>c.id===pick.id);if(it)it.installed=true;
+  STATE=await api('state');$('#b-cores').textContent=STATE.totals.cores;$('#b-games').textContent=STATE.totals.games;
+  toast('✓ Installed '+esc(pick.name)+(opts.length>1?' · more options in Cores → Browse':''));
+  btn.outerHTML='<span class="pill ok">✓ '+esc(pick.name)+' installed</span>';
 }
 
 /* ---------- Missing Files ---------- */
@@ -1113,14 +1415,114 @@ async function renderScreens(){
 }
 
 /* ---------- Cores ---------- */
+let CATALOG=null, coreQ='', coreShowInstalled=false;
+function coreGames(pid){const s=(STATE.systems||[]).find(x=>x.id===pid);return s?s.count:0;}
 function renderCores(){
-  const cores=STATE.cores.slice().sort((a,b)=>a.id.localeCompare(b.id));
-  let rows=cores.map(c=>`<tr><td><b>${esc(c.shortname||c.id)}</b><div class="muted" style="margin:0">${esc(c.description||'')}</div></td>
-    <td>${esc(c.author)}</td><td>${esc(c.version)}</td>
-    <td>${c.url?`<span class="cardlink" onclick="openUrl('${esc(c.url)}')">GitHub ↗</span>`:''}</td></tr>`).join('');
-  $('#content').innerHTML=`<div class="panelbox"><h3>${cores.length} cores installed</h3>
-    <p>Each core is one emulated system. Update them anytime with Pocket Sync's “Cores” tab.</p></div>
-    <div class="panelbox" style="padding:6px 0"><table><thead><tr><th>System</th><th>Author</th><th>Version</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  const cores=STATE.cores.slice().sort((a,b)=>(a.shortname||a.id).localeCompare(b.shortname||b.id));
+  let rows=cores.map(c=>{
+    const n=coreGames(c.platform);
+    const g=n>0?`<span class="tag has">${n}</span>`:`<span style="color:var(--dim)">—</span>`;
+    return `<tr><td><b>${esc(c.shortname||c.id)}</b><div class="muted" style="margin:0">${esc(c.description||'')}</div></td>
+      <td>${esc(c.author)}</td><td>${esc(c.version)}</td><td>${g}</td>
+      <td style="text-align:right;white-space:nowrap">
+        ${c.url?`<span class="cardlink" onclick="openUrl('${esc(c.url)}')">GitHub ↗</span>&nbsp;&nbsp;`:''}
+        <span class="cardlink" style="color:var(--red)" onclick="uninstallCore('${esc(c.id)}')">Uninstall</span>
+      </td></tr>`;
+  }).join('');
+  const corePids=new Set(STATE.cores.map(c=>c.platform));
+  const orphans=(STATE.systems||[]).filter(s=>!corePids.has(s.id));
+  const sweepBtn=orphans.length
+    ? `<button class="btn ghost" onclick="sweepCores()" title="Delete BIOS/support files and menu entries left behind by cores you removed">🧽 Remove ${orphans.length} leftover system${orphans.length>1?'s':''}</button>` : '';
+  $('#content').innerHTML=`<div class="panelbox" style="display:flex;justify-content:space-between;align-items:center;gap:16px;flex-wrap:wrap">
+      <div style="min-width:240px"><h3>${cores.length} cores installed</h3>
+      <p style="margin:0">Each core is one emulated system. Browse the catalog to add more, prune ones you don't use, or uninstall individually.</p></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn" onclick="showCatalog()">＋ Browse &amp; install</button>
+        <button class="btn ghost" onclick="keepEssentialCores()" title="Uninstall every core that none of your installed games need">✂ Keep only essential</button>
+        ${sweepBtn}
+      </div></div>
+    <div class="panelbox" style="padding:6px 0"><table><thead><tr><th>System</th><th>Author</th><th>Version</th><th>Games</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    <div id="catalogwrap"></div>`;
+}
+async function uninstallCore(id){
+  const c=(STATE.cores||[]).find(x=>x.id===id)||{};
+  const name=c.shortname||id;
+  if(!confirm('Uninstall "'+name+'"?\n\nThis removes the core (the emulated system) from your card. Your games and saves are kept.'))return;
+  toast('<span class="spin"></span>Uninstalling '+esc(name)+'…',60000);
+  const r=await api('coreuninstall','&id='+encodeURIComponent(id));
+  if(r.error){toast('⚠️ '+r.error);return;}
+  toast('✓ Uninstalled '+esc(name));
+  CATALOG=null;
+  STATE=await api('state');$('#b-cores').textContent=STATE.totals.cores;
+  renderCores();
+}
+async function keepEssentialCores(){
+  const withGames=new Set((STATE.systems||[]).filter(s=>s.count>0).map(s=>s.id));
+  if(!withGames.size){toast('No installed games found — add games first, or this would remove every core.');return;}
+  const removable=STATE.cores.filter(c=>!withGames.has(c.platform));
+  if(!removable.length){toast('All your cores are already essential.');return;}
+  if(!confirm('Keep only essential cores?\n\nThis uninstalls '+removable.length+' core(s) that none of your installed games use, and keeps '+(STATE.cores.length-removable.length)+'. Your games and saves are untouched.'))return;
+  toast('<span class="spin"></span>Removing unused cores…',120000);
+  const r=await api('coreessential');
+  if(r.error){toast('⚠️ '+r.error);return;}
+  toast('✓ Kept '+r.keptCount+' essential core(s) · removed '+r.removedCount);
+  CATALOG=null;
+  STATE=await api('state');$('#b-cores').textContent=STATE.totals.cores;
+  renderCores();
+}
+async function sweepCores(){
+  if(!confirm('Remove leftover files from uninstalled systems?\n\nThese are BIOS/support files and empty menu entries for cores you removed. Real game files are kept (it checks the online catalog to tell them apart). Your games and saves are safe.'))return;
+  toast('<span class="spin"></span>Cleaning up leftovers…',120000);
+  const r=await api('coresweep');
+  if(r.error){toast('⚠️ '+r.error);return;}
+  let msg='✓ Removed '+r.removedCount+' leftover system'+(r.removedCount===1?'':'s');
+  if(r.kept&&r.kept.length)msg+=' · kept '+r.kept.length+' that still have games';
+  if(r.offline)msg+=' (offline — couldn\'t reach the catalog, so only fully-empty systems were cleared)';
+  toast(msg,4200);
+  STATE=await api('state');
+  $('#b-games').textContent=STATE.totals.games;$('#b-cores').textContent=STATE.totals.cores;
+  renderCores();
+}
+async function showCatalog(){
+  const w=$('#catalogwrap');
+  w.innerHTML='<div class="panelbox"><div class="muted" style="margin:0"><span class="spin"></span>Loading the core catalog…</div></div>';
+  w.scrollIntoView({behavior:'smooth',block:'start'});
+  if(!CATALOG){const r=await api('catalog');if(r.error){w.innerHTML='<div class="panelbox"><div class="warn">⚠️ '+esc(r.error)+'</div></div>';return;}CATALOG=r.items;}
+  drawCatalog();
+}
+function drawCatalog(){
+  const w=$('#catalogwrap'), ql=coreQ.trim().toLowerCase();
+  let items=CATALOG.filter(c=>coreShowInstalled||!c.installed);
+  if(ql)items=items.filter(c=>(c.name+' '+c.id+' '+c.manufacturer).toLowerCase().includes(ql));
+  const avail=CATALOG.filter(c=>!c.installed).length;
+  let rows=items.map(c=>{
+    const meta=[c.manufacturer,c.year,c.category].filter(Boolean).join(' · ');
+    const action=c.installed
+      ? `<span class="pill ok">installed</span>`
+      : `<button class="btn" onclick="installCore(this,'${esc(c.id)}')">Install</button>`;
+    return `<tr><td><b>${esc(c.name)}</b><div class="muted" style="margin:0">${esc(c.id)}${c.requiresLicense?' · needs a license file':''}</div></td>
+      <td>${esc(meta)}</td><td>${esc(c.version)}</td><td style="text-align:right">${action}</td></tr>`;
+  }).join('')||'<tr><td colspan="4"><div class="muted" style="margin:0">No cores match.</div></td></tr>';
+  w.innerHTML=`<div class="section-title" style="margin-top:8px">Core catalog</div>
+    <div class="panelbox"><div class="row" style="margin:0">
+      <input type="search" id="coreq" placeholder="Search the catalog…" value="${esc(coreQ)}">
+      <label class="toggle"><input type="checkbox" id="csi" ${coreShowInstalled?'checked':''}> show installed</label>
+      <span class="muted" style="margin:0">${avail} available to install</span>
+    </div></div>
+    <div class="panelbox" style="padding:6px 0"><table><thead><tr><th>System</th><th>Maker</th><th>Version</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  $('#coreq').addEventListener('input',e=>{coreQ=e.target.value;drawCatalog();});
+  $('#csi').addEventListener('change',e=>{coreShowInstalled=e.target.checked;drawCatalog();});
+}
+async function installCore(btn,id){
+  const cat=(CATALOG||[]).find(c=>c.id===id)||{};
+  const name=cat.name||id;
+  btn.disabled=true;btn.innerHTML='<span class="spin"></span>Installing…';
+  const r=await api('coreinstall','&id='+encodeURIComponent(id));
+  if(r.error){toast('⚠️ '+r.error);btn.disabled=false;btn.textContent='Install';return;}
+  toast('✓ Installed '+esc(name));
+  const it=CATALOG.find(c=>c.id===id);if(it)it.installed=true;
+  STATE=await api('state');$('#b-cores').textContent=STATE.totals.cores;
+  drawCatalog();
 }
 
 /* ---------- Storage ---------- */
